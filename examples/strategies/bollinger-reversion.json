@@ -1,0 +1,50 @@
+{
+  "name": "Bollinger Band Mean Reversion",
+  "description": "Buys when price touches the lower band and RSI confirms oversold. Exits at the middle band. Classic mean reversion — works best in ranging, low-trend markets.",
+
+  "market": {
+    "symbol": "BTCUSDT",
+    "timeframe": "1H"
+  },
+
+  "indicators": {
+    "bb":    { "type": "bollinger", "period": 20, "std_mult": 2 },
+    "rsi14": { "type": "rsi",       "period": 14 },
+    "atr14": { "type": "atr",       "period": 14 }
+  },
+
+  "entry": {
+    "long": {
+      "when": {
+        "all": [
+          { "left": "price",  "op": "<=", "right": "bb_lower", "label": "Price at or below lower Bollinger Band" },
+          { "left": "rsi14",  "op": "<",  "value": 35,          "label": "RSI(14) below 35 — oversold" }
+        ]
+      }
+    },
+    "short": {
+      "when": {
+        "all": [
+          { "left": "price",  "op": ">=", "right": "bb_upper", "label": "Price at or above upper Bollinger Band" },
+          { "left": "rsi14",  "op": ">",  "value": 65,          "label": "RSI(14) above 65 — overbought" }
+        ]
+      }
+    }
+  },
+
+  "exit": {
+    "stop_loss":   { "type": "atr", "multiplier": 1.5, "indicator": "atr14" },
+    "take_profit": { "type": "indicator_touch", "indicator": "bb_middle" },
+    "signal": {
+      "long":  { "left": "price", "op": ">=", "right": "bb_middle" },
+      "short": { "left": "price", "op": "<=", "right": "bb_middle" }
+    }
+  },
+
+  "risk": {
+    "sizing":             { "type": "pct_portfolio", "value": 1.5 },
+    "max_size_usd":       200,
+    "max_trades_per_day": 4,
+    "max_open_positions": 2
+  }
+}

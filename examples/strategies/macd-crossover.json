@@ -1,0 +1,52 @@
+{
+  "name": "MACD Crossover + EMA Trend Filter",
+  "description": "Classic MACD crossover entries, filtered by a 200 EMA trend. Long when MACD crosses above signal in an uptrend. ATR-based stop loss sizes to actual volatility.",
+
+  "market": {
+    "symbol": "BTCUSDT",
+    "timeframe": "4H"
+  },
+
+  "indicators": {
+    "ema200": { "type": "ema",  "period": 200 },
+    "macd":   { "type": "macd", "fast": 12, "slow": 26, "signal": 9 },
+    "atr14":  { "type": "atr",  "period": 14 }
+  },
+
+  "entry": {
+    "long": {
+      "when": {
+        "all": [
+          { "left": "price",           "op": ">",           "right": "ema200",          "label": "Price above EMA(200) — uptrend only" },
+          { "left": "macd_line",       "op": "cross_above", "right": "macd_signal_line", "label": "MACD crossed above signal line" },
+          { "left": "macd_histogram",  "op": ">",           "value": 0,                  "label": "MACD histogram positive (momentum)" }
+        ]
+      }
+    },
+    "short": {
+      "when": {
+        "all": [
+          { "left": "price",           "op": "<",           "right": "ema200",          "label": "Price below EMA(200) — downtrend only" },
+          { "left": "macd_line",       "op": "cross_below", "right": "macd_signal_line", "label": "MACD crossed below signal line" },
+          { "left": "macd_histogram",  "op": "<",           "value": 0,                  "label": "MACD histogram negative (momentum)" }
+        ]
+      }
+    }
+  },
+
+  "exit": {
+    "stop_loss":   { "type": "atr", "multiplier": 2, "indicator": "atr14" },
+    "take_profit": { "type": "atr", "multiplier": 4, "indicator": "atr14" },
+    "signal": {
+      "long":  { "left": "macd_line", "op": "cross_below", "right": "macd_signal_line" },
+      "short": { "left": "macd_line", "op": "cross_above", "right": "macd_signal_line" }
+    }
+  },
+
+  "risk": {
+    "sizing":             { "type": "pct_portfolio", "value": 2 },
+    "max_size_usd":       500,
+    "max_trades_per_day": 2,
+    "max_open_positions": 1
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "name": "Supertrend + Stochastic Momentum",
+  "description": "Supertrend defines the direction. Stochastic times the entry — only enter when K crosses D in the trend direction and momentum is not yet exhausted. ATR trailing stop.",
+
+  "market": {
+    "symbol": "ETHUSDT",
+    "timeframe": "15m"
+  },
+
+  "indicators": {
+    "st":    { "type": "supertrend", "period": 10, "multiplier": 3 },
+    "stoch": { "type": "stochastic", "k_period": 14, "d_period": 3 },
+    "atr14": { "type": "atr",        "period": 14 }
+  },
+
+  "entry": {
+    "long": {
+      "when": {
+        "all": [
+          { "left": "st_direction",  "op": "==", "value": 1,  "label": "Supertrend bullish (direction = 1)" },
+          { "left": "stoch_k",       "op": "cross_above", "right": "stoch_d", "label": "Stochastic K crossed above D" },
+          { "left": "stoch_k",       "op": "<",  "value": 60, "label": "Stoch K below 60 — not yet overbought" }
+        ]
+      }
+    },
+    "short": {
+      "when": {
+        "all": [
+          { "left": "st_direction",  "op": "==", "value": -1, "label": "Supertrend bearish (direction = -1)" },
+          { "left": "stoch_k",       "op": "cross_below", "right": "stoch_d", "label": "Stochastic K crossed below D" },
+          { "left": "stoch_k",       "op": ">",  "value": 40, "label": "Stoch K above 40 — not yet oversold" }
+        ]
+      }
+    }
+  },
+
+  "exit": {
+    "stop_loss":   { "type": "trailing_pct", "value": 1.0 },
+    "take_profit": { "type": "atr", "multiplier": 3, "indicator": "atr14" },
+    "signal": {
+      "long":  { "left": "st_direction", "op": "==", "value": -1 },
+      "short": { "left": "st_direction", "op": "==", "value": 1 }
+    }
+  },
+
+  "risk": {
+    "sizing":             { "type": "atr_based", "risk_usd": 20, "indicator": "atr14" },
+    "max_size_usd":       300,
+    "max_trades_per_day": 6,
+    "max_open_positions": 1
+  }
+}

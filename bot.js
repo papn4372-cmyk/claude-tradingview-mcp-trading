@@ -1,683 +1,99 @@
 /**
- * Claude + TradingView MCP — Automated Trading Bot
+ * Claude Trading Bot — entry point.
  *
- * Cloud mode: runs on Railway on a schedule. Pulls candle data direct from
- * Binance (free, no auth), calculates all indicators, runs safety check,
- * executes via BitGet if everything lines up.
+ * The engine lives in engine/. The strategy lives in strategy.json (or any
+ * JSON file you pass as an argument). Bot logic never changes — only the
+ * strategy file does.
  *
- * Local mode: run manually — node bot.js
- * Cloud mode: deploy to Railway, set env vars, Railway triggers on cron schedule
+ *   node bot.js                          run with strategy.json
+ *   node bot.js my-strategy.json         run with a custom strategy file
+ *   node bot.js --tax-summary            print trade summary
+ *   node bot.js --list-indicators        print all available indicators
  */
 
 import "dotenv/config";
-import { readFileSync, writeFileSync, existsSync, appendFileSync } from "fs";
-import crypto from "crypto";
+import { readFileSync, existsSync, writeFileSync } from "fs";
 import { execSync } from "child_process";
+import { runStrategy } from "./engine/runner.js";
+import { BitGetExchange } from "./engine/exchanges/bitget.js";
+import { PaperExchange } from "./engine/exchanges/paper.js";
+import { initCsv, printTaxSummary } from "./engine/logger.js";
+
+// ─── CLI flags ────────────────────────────────────────────────────────────────
+
+if (process.argv.includes("--tax-summary")) {
+  printTaxSummary();
+  process.exit(0);
+}
+
+if (process.argv.includes("--list-indicators")) {
+  const { REGISTRY } = await import("./engine/indicators.js");
+  console.log("\nAvailable indicators:\n");
+  // REGISTRY is not exported — list via known exports
+  console.log("  Trend:      ema, sma, wma, vwap, supertrend, ichimoku");
+  console.log("  Momentum:   rsi, macd, stochastic, cci, williams_r, roc");
+  console.log("  Volatility: atr, bollinger, keltner");
+  console.log("  Volume:     obv, mfi");
+  console.log("\nReference any by name in strategy.json → indicators.\n");
+  process.exit(0);
+}
 
 // ─── Onboarding ───────────────────────────────────────────────────────────────
-
-function openFile(path) {
-  const cmd =
-    process.platform === "win32"
-      ? `start "" "${path}"`
-      : process.platform === "darwin"
-        ? `open "${path}"`
-        : `xdg-open "${path}"`;
-  try {
-    execSync(cmd);
-  } catch {}
-}
 
 function checkOnboarding() {
   const required = ["BITGET_API_KEY", "BITGET_SECRET_KEY", "BITGET_PASSPHRASE"];
   const missing = required.filter((k) => !process.env[k]);
+  const paperTrading = process.env.PAPER_TRADING !== "false";
 
-  if (!existsSync(".env")) {
-    console.log(
-      "\n⚠️  No .env file found — opening it for you to fill in...\n",
-    );
-    writeFileSync(
-      ".env",
-      [
-        "# BitGet credentials",
-        "BITGET_API_KEY=",
-        "BITGET_SECRET_KEY=",
-        "BITGET_PASSPHRASE=",
-        "",
-        "# Trading config",
-        "PORTFOLIO_VALUE_USD=1000",
-        "MAX_TRADE_SIZE_USD=100",
-        "MAX_TRADES_PER_DAY=3",
-        "PAPER_TRADING=true",
-        "SYMBOL=BTCUSDT",
-        "TIMEFRAME=4H",
-      ].join("\n") + "\n",
-    );
-    openFile(".env");
-    console.log(
-      "Fill in your BitGet credentials in .env then re-run: node bot.js\n",
-    );
+  if (!paperTrading && missing.length > 0) {
+    const envFile = ".env";
+    if (!existsSync(envFile)) {
+      writeFileSync(envFile,
+        "BITGET_API_KEY=\nBITGET_SECRET_KEY=\nBITGET_PASSPHRASE=\nPORTFOLIO_VALUE_USD=1000\nPAPER_TRADING=true\nTRADE_MODE=spot\n"
+      );
+    }
+    const cmd = process.platform === "win32" ? `start "" "${envFile}"` : process.platform === "darwin" ? `open "${envFile}"` : `xdg-open "${envFile}"`;
+    try { execSync(cmd); } catch {}
+    console.log(`\n⚠️  PAPER_TRADING=false but credentials missing: ${missing.join(", ")}`);
+    console.log("Add them to .env, then re-run.\n");
     process.exit(0);
   }
-
-  if (missing.length > 0) {
-    console.log(`\n⚠️  Missing credentials in .env: ${missing.join(", ")}`);
-    console.log("Opening .env for you now...\n");
-    openFile(".env");
-    console.log("Add the missing values then re-run: node bot.js\n");
-    process.exit(0);
-  }
-
-  // Always print the CSV location so users know where to find their trade log
-  const csvPath = new URL("trades.csv", import.meta.url).pathname;
-  console.log(`\n📄 Trade log: ${csvPath}`);
-  console.log(
-    `   Open in Google Sheets or Excel any time — or tell Claude to move it:\n` +
-      `   "Move my trades.csv to ~/Desktop" or "Move it to my Documents folder"\n`,
-  );
 }
 
-// ─── Config ────────────────────────────────────────────────────────────────
+// ─── Load strategy ────────────────────────────────────────────────────────────
 
-const POSITION_SIZE_PCT = 0.01; // risk 1% of portfolio per trade
-const EXCHANGE_FEE_RATE = 0.001; // 0.1% taker fee (BitGet maker/taker)
-const VWAP_MAX_DEVIATION_PCT = 1.5; // skip trade if price is >1.5% from VWAP
-const LOG_RETENTION_DAYS = 90;
+const strategyArg = process.argv.slice(2).find((a) => a.endsWith(".json") && !a.startsWith("--"));
+const strategyFile = strategyArg ?? "strategy.json";
 
-const CONFIG = {
-  symbol: process.env.SYMBOL || "BTCUSDT",
-  timeframe: process.env.TIMEFRAME || "4H",
-  portfolioValue: parseFloat(process.env.PORTFOLIO_VALUE_USD || "1000"),
-  maxTradeSizeUSD: parseFloat(process.env.MAX_TRADE_SIZE_USD || "100"),
-  maxTradesPerDay: parseInt(process.env.MAX_TRADES_PER_DAY || "3"),
-  paperTrading: process.env.PAPER_TRADING !== "false",
-  tradeMode: process.env.TRADE_MODE || "spot",
-  bitget: {
-    apiKey: process.env.BITGET_API_KEY,
-    secretKey: process.env.BITGET_SECRET_KEY,
-    passphrase: process.env.BITGET_PASSPHRASE,
-    baseUrl: process.env.BITGET_BASE_URL || "https://api.bitget.com",
-  },
-};
-
-const LOG_FILE = "safety-check-log.json";
-
-// ─── Logging ────────────────────────────────────────────────────────────────
-
-function loadLog() {
-  try {
-    return JSON.parse(readFileSync(LOG_FILE, "utf8"));
-  } catch {
-    return { trades: [] };
-  }
+if (!existsSync(strategyFile)) {
+  console.error(`\n❌ Strategy file not found: ${strategyFile}`);
+  console.error("   Create strategy.json or pass a path: node bot.js my-strategy.json\n");
+  process.exit(1);
 }
 
-function saveLog(log) {
-  writeFileSync(LOG_FILE, JSON.stringify(log, null, 2));
-}
+const strategy = JSON.parse(readFileSync(strategyFile, "utf8"));
 
-function pruneLog(log) {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - LOG_RETENTION_DAYS);
-  const before = log.trades.length;
-  log.trades = log.trades.filter((t) => new Date(t.timestamp) >= cutoff);
-  const pruned = before - log.trades.length;
-  if (pruned > 0)
-    console.log(
-      `  Pruned ${pruned} old log entries (>${LOG_RETENTION_DAYS} days)`,
-    );
-}
-
-function countTodaysTrades(log) {
-  const today = new Date().toISOString().slice(0, 10);
-  return log.trades.filter(
-    (t) => t.timestamp.startsWith(today) && t.orderPlaced,
-  ).length;
-}
-
-// ─── Market Data (Binance public API — free, no auth) ───────────────────────
-
-const BINANCE_INTERVAL_MAP = {
-  "1m": "1m",
-  "3m": "3m",
-  "5m": "5m",
-  "15m": "15m",
-  "30m": "30m",
-  "1H": "1h",
-  "4H": "4h",
-  "1D": "1d",
-  "1W": "1w",
-};
-
-// Candles per 24h per timeframe — determines how many to fetch for a full session VWAP
-const CANDLES_PER_DAY = {
-  "1m": 1440,
-  "3m": 480,
-  "5m": 288,
-  "15m": 96,
-  "30m": 48,
-  "1H": 24,
-  "4H": 6,
-  "1D": 1,
-  "1W": 1,
-};
-
-function candlesNeeded(timeframe) {
-  return Math.max(50, (CANDLES_PER_DAY[timeframe] ?? 100) + 20);
-}
-
-async function fetchWithRetry(url, options = {}, retries = 3) {
-  let lastErr;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await fetch(url, options);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < retries) {
-        const delay = 1000 * 2 ** attempt;
-        console.log(
-          `  Fetch failed (attempt ${attempt + 1}/${retries + 1}), retrying in ${delay / 1000}s…`,
-        );
-        await new Promise((r) => setTimeout(r, delay));
-      }
-    }
-  }
-  throw lastErr;
-}
-
-async function fetchCandles(symbol, interval) {
-  const limit = candlesNeeded(interval);
-  const binanceInterval = BINANCE_INTERVAL_MAP[interval] || "1m";
-  const url = `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${binanceInterval}&limit=${limit}`;
-  const res = await fetchWithRetry(url);
-  if (!res.ok) throw new Error(`Binance API error: ${res.status}`);
-  const data = await res.json();
-  return data.map((k) => ({
-    time: k[0],
-    open: parseFloat(k[1]),
-    high: parseFloat(k[2]),
-    low: parseFloat(k[3]),
-    close: parseFloat(k[4]),
-    volume: parseFloat(k[5]),
-  }));
-}
-
-// ─── Indicator Calculations ──────────────────────────────────────────────────
-
-function calcEMA(closes, period) {
-  const multiplier = 2 / (period + 1);
-  let ema = closes.slice(0, period).reduce((a, b) => a + b, 0) / period;
-  for (let i = period; i < closes.length; i++) {
-    ema = closes[i] * multiplier + ema * (1 - multiplier);
-  }
-  return ema;
-}
-
-function calcRSI(closes, period = 14) {
-  if (closes.length < period + 1) return null;
-  let gains = 0,
-    losses = 0;
-  for (let i = closes.length - period; i < closes.length; i++) {
-    const diff = closes[i] - closes[i - 1];
-    if (diff > 0) gains += diff;
-    else losses -= diff;
-  }
-  const avgGain = gains / period;
-  const avgLoss = losses / period;
-  if (avgLoss === 0) return 100;
-  return 100 - 100 / (1 + avgGain / avgLoss);
-}
-
-// VWAP — session-based, resets at midnight UTC
-function calcVWAP(candles) {
-  const midnightUTC = new Date();
-  midnightUTC.setUTCHours(0, 0, 0, 0);
-  const sessionCandles = candles.filter((c) => c.time >= midnightUTC.getTime());
-  if (sessionCandles.length === 0) return null;
-  let cumTPV = 0,
-    cumVol = 0;
-  for (const c of sessionCandles) {
-    cumTPV += ((c.high + c.low + c.close) / 3) * c.volume;
-    cumVol += c.volume;
-  }
-  return cumVol === 0 ? null : cumTPV / cumVol;
-}
-
-// ─── Safety Check ───────────────────────────────────────────────────────────
-
-function runSafetyCheck(price, ema8, vwap, rsi3) {
-  const results = [];
-
-  const check = (label, required, actual, pass) => {
-    results.push({ label, required, actual, pass });
-    const icon = pass ? "✅" : "🚫";
-    console.log(`  ${icon} ${label}`);
-    console.log(`     Required: ${required} | Actual: ${actual}`);
-  };
-
-  console.log("\n── Safety Check ─────────────────────────────────────────\n");
-
-  const bullishBias = price > vwap && price > ema8;
-  const bearishBias = price < vwap && price < ema8;
-  let side = null;
-
-  if (bullishBias) {
-    side = "buy";
-    console.log("  Bias: BULLISH — checking long entry conditions\n");
-    check(
-      "Price above VWAP (buyers in control)",
-      `> ${vwap.toFixed(2)}`,
-      price.toFixed(2),
-      price > vwap,
-    );
-    check(
-      "Price above EMA(8) (uptrend confirmed)",
-      `> ${ema8.toFixed(2)}`,
-      price.toFixed(2),
-      price > ema8,
-    );
-    check(
-      "RSI(3) below 30 (snap-back setup in uptrend)",
-      "< 30",
-      rsi3.toFixed(2),
-      rsi3 < 30,
-    );
-  } else if (bearishBias) {
-    side = "sell";
-    console.log("  Bias: BEARISH — checking short entry conditions\n");
-    check(
-      "Price below VWAP (sellers in control)",
-      `< ${vwap.toFixed(2)}`,
-      price.toFixed(2),
-      price < vwap,
-    );
-    check(
-      "Price below EMA(8) (downtrend confirmed)",
-      `< ${ema8.toFixed(2)}`,
-      price.toFixed(2),
-      price < ema8,
-    );
-    check(
-      "RSI(3) above 70 (reversal setup in downtrend)",
-      "> 70",
-      rsi3.toFixed(2),
-      rsi3 > 70,
-    );
-  } else {
-    console.log("  Bias: NEUTRAL — no clear direction. No trade.\n");
-    results.push({
-      label: "Market bias",
-      required: "Bullish or bearish",
-      actual: "Neutral",
-      pass: false,
-    });
-  }
-
-  // VWAP deviation check applies to both directions
-  if (side) {
-    const distFromVWAP = Math.abs((price - vwap) / vwap) * 100;
-    check(
-      "Price within 1.5% of VWAP (not overextended)",
-      `< ${VWAP_MAX_DEVIATION_PCT}%`,
-      `${distFromVWAP.toFixed(2)}%`,
-      distFromVWAP < VWAP_MAX_DEVIATION_PCT,
-    );
-  }
-
-  return { results, allPass: results.every((r) => r.pass), side };
-}
-
-// ─── Trade Limits ────────────────────────────────────────────────────────────
-
-function checkTradeLimits(log, tradeSize) {
-  const todayCount = countTodaysTrades(log);
-
-  console.log("\n── Trade Limits ─────────────────────────────────────────\n");
-
-  if (todayCount >= CONFIG.maxTradesPerDay) {
-    console.log(
-      `🚫 Max trades per day reached: ${todayCount}/${CONFIG.maxTradesPerDay}`,
-    );
-    return false;
-  }
-
-  console.log(
-    `✅ Trades today: ${todayCount}/${CONFIG.maxTradesPerDay} — within limit`,
-  );
-  console.log(
-    `✅ Trade size: $${tradeSize.toFixed(2)} — within max $${CONFIG.maxTradeSizeUSD}`,
-  );
-
-  return true;
-}
-
-// ─── BitGet Execution ────────────────────────────────────────────────────────
-
-function signBitGet(timestamp, method, path, body = "") {
-  const message = `${timestamp}${method}${path}${body}`;
-  return crypto
-    .createHmac("sha256", CONFIG.bitget.secretKey)
-    .update(message)
-    .digest("base64");
-}
-
-async function placeBitGetOrder(symbol, side, sizeUSD, price) {
-  const quantity = (sizeUSD / price).toFixed(6);
-  const timestamp = Date.now().toString();
-  const path =
-    CONFIG.tradeMode === "spot"
-      ? "/api/v2/spot/trade/placeOrder"
-      : "/api/v2/mix/order/placeOrder";
-
-  const body = JSON.stringify({
-    symbol,
-    side,
-    orderType: "market",
-    quantity,
-    ...(CONFIG.tradeMode === "futures" && {
-      productType: "USDT-FUTURES",
-      marginMode: "isolated",
-      marginCoin: "USDT",
-    }),
-  });
-
-  const signature = signBitGet(timestamp, "POST", path, body);
-
-  const res = await fetchWithRetry(`${CONFIG.bitget.baseUrl}${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "ACCESS-KEY": CONFIG.bitget.apiKey,
-      "ACCESS-SIGN": signature,
-      "ACCESS-TIMESTAMP": timestamp,
-      "ACCESS-PASSPHRASE": CONFIG.bitget.passphrase,
-    },
-    body,
-  });
-
-  const data = await res.json();
-  if (data.code !== "00000") {
-    throw new Error(`BitGet order failed: ${data.msg}`);
-  }
-
-  return data.data;
-}
-
-// ─── Tax CSV Logging ─────────────────────────────────────────────────────────
-
-const CSV_FILE = "trades.csv";
-const CSV_HEADERS = [
-  "Date",
-  "Time (UTC)",
-  "Exchange",
-  "Symbol",
-  "Side",
-  "Quantity",
-  "Price",
-  "Total USD",
-  "Fee (est.)",
-  "Net Amount",
-  "Order ID",
-  "Mode",
-  "Notes",
-].join(",");
-
-function initCsv() {
-  if (!existsSync(CSV_FILE)) {
-    const funnyNote = `,,,,,,,,,,,"NOTE","Hey, if you're at this stage of the video, you must be enjoying it... perhaps you could hit subscribe now? :)"`;
-    writeFileSync(CSV_FILE, CSV_HEADERS + "\n" + funnyNote + "\n");
-    console.log(
-      `📄 Created ${CSV_FILE} — open in Google Sheets or Excel to track trades.`,
-    );
-  }
-}
-
-function writeTradeCsv(logEntry) {
-  const now = new Date(logEntry.timestamp);
-  const date = now.toISOString().slice(0, 10);
-  const time = now.toISOString().slice(11, 19);
-
-  let side, quantity, totalUSD, fee, netAmount, orderId, mode, notes;
-
-  if (!logEntry.allPass) {
-    const failed = logEntry.conditions
-      .filter((c) => !c.pass)
-      .map((c) => c.label)
-      .join("; ");
-    side = "";
-    quantity = "";
-    totalUSD = "";
-    fee = "";
-    netAmount = "";
-    orderId = "BLOCKED";
-    mode = "BLOCKED";
-    notes = `Failed: ${failed}`;
-  } else {
-    side = logEntry.side === "sell" ? "SELL" : "BUY";
-    quantity = (logEntry.tradeSize / logEntry.price).toFixed(6);
-    totalUSD = logEntry.tradeSize.toFixed(2);
-    fee = (logEntry.tradeSize * EXCHANGE_FEE_RATE).toFixed(4);
-    netAmount = (logEntry.tradeSize - parseFloat(fee)).toFixed(2);
-    orderId = logEntry.orderId || "";
-    mode = logEntry.paperTrading ? "PAPER" : "LIVE";
-    notes = logEntry.error ? `Error: ${logEntry.error}` : "All conditions met";
-  }
-
-  const row = [
-    date,
-    time,
-    "BitGet",
-    logEntry.symbol,
-    side,
-    quantity,
-    logEntry.price.toFixed(2),
-    totalUSD,
-    fee,
-    netAmount,
-    orderId,
-    mode,
-    `"${notes}"`,
-  ].join(",");
-
-  appendFileSync(CSV_FILE, row + "\n");
-  console.log(`Tax record saved → ${CSV_FILE}`);
-}
-
-// Quote-aware CSV line parser — handles commas inside "quoted fields"
-function parseCSVLine(line) {
-  const fields = [];
-  let inQuotes = false;
-  let field = "";
-  for (const ch of line) {
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-    } else if (ch === "," && !inQuotes) {
-      fields.push(field);
-      field = "";
-    } else {
-      field += ch;
-    }
-  }
-  fields.push(field);
-  return fields;
-}
-
-// Tax summary command: node bot.js --tax-summary
-function generateTaxSummary() {
-  if (!existsSync(CSV_FILE)) {
-    console.log("No trades.csv found — no trades have been recorded yet.");
-    return;
-  }
-
-  const lines = readFileSync(CSV_FILE, "utf8").trim().split("\n");
-  const rows = lines.slice(1).map(parseCSVLine);
-
-  let liveCount = 0,
-    paperCount = 0,
-    blockedCount = 0;
-  let totalVolume = 0,
-    totalFees = 0;
-
-  for (const r of rows) {
-    const mode = r[11];
-    if (mode === "LIVE") {
-      liveCount++;
-      totalVolume += parseFloat(r[7] || 0);
-      totalFees += parseFloat(r[8] || 0);
-    } else if (mode === "PAPER") {
-      paperCount++;
-    } else if (mode === "BLOCKED") {
-      blockedCount++;
-    }
-  }
-
-  console.log("\n── Tax Summary ──────────────────────────────────────────\n");
-  console.log(`  Total decisions logged : ${rows.length}`);
-  console.log(`  Live trades executed   : ${liveCount}`);
-  console.log(`  Paper trades           : ${paperCount}`);
-  console.log(`  Blocked by safety check: ${blockedCount}`);
-  console.log(`  Total volume (USD)     : $${totalVolume.toFixed(2)}`);
-  console.log(`  Total fees paid (est.) : $${totalFees.toFixed(4)}`);
-  console.log(`\n  Full record: ${CSV_FILE}`);
-  console.log("─────────────────────────────────────────────────────────\n");
-}
-
-// ─── Main ────────────────────────────────────────────────────────────────────
+// ─── Run ─────────────────────────────────────────────────────────────────────
 
 async function run() {
   checkOnboarding();
   initCsv();
+
+  const paperTrading = process.env.PAPER_TRADING !== "false";
+  const exchange = paperTrading ? new PaperExchange() : new BitGetExchange();
+
   console.log("═══════════════════════════════════════════════════════════");
-  console.log("  Claude Trading Bot");
+  console.log(`  ${strategy.name}`);
   console.log(`  ${new Date().toISOString()}`);
-  console.log(
-    `  Mode: ${CONFIG.paperTrading ? "📋 PAPER TRADING" : "🔴 LIVE TRADING"}`,
-  );
+  console.log(`  Mode: ${paperTrading ? "📋 PAPER TRADING" : "🔴 LIVE TRADING"}`);
   console.log("═══════════════════════════════════════════════════════════");
 
-  // Load strategy name for display only
-  const rules = JSON.parse(readFileSync("rules.json", "utf8"));
-  console.log(`\nStrategy: ${rules.strategy.name}`);
-  console.log(`Symbol: ${CONFIG.symbol} | Timeframe: ${CONFIG.timeframe}`);
+  await runStrategy(strategy, exchange);
 
-  const log = loadLog();
-  pruneLog(log);
-
-  const tradeSize = Math.min(
-    CONFIG.portfolioValue * POSITION_SIZE_PCT,
-    CONFIG.maxTradeSizeUSD,
-  );
-
-  const withinLimits = checkTradeLimits(log, tradeSize);
-  if (!withinLimits) {
-    console.log("\nBot stopping — trade limits reached for today.");
-    return;
-  }
-
-  console.log("\n── Fetching market data from Binance ───────────────────\n");
-  const candles = await fetchCandles(CONFIG.symbol, CONFIG.timeframe);
-  const closes = candles.map((c) => c.close);
-  const price = closes[closes.length - 1];
-  console.log(`  Current price: $${price.toFixed(2)}`);
-
-  const ema8 = calcEMA(closes, 8);
-  const vwap = calcVWAP(candles);
-  const rsi3 = calcRSI(closes, 3);
-
-  console.log(`  EMA(8):  $${ema8.toFixed(2)}`);
-  console.log(`  VWAP:    $${vwap ? vwap.toFixed(2) : "N/A"}`);
-  console.log(`  RSI(3):  ${rsi3 ? rsi3.toFixed(2) : "N/A"}`);
-
-  if (!vwap || !rsi3) {
-    console.log("\n⚠️  Not enough data to calculate indicators. Exiting.");
-    return;
-  }
-
-  const { results, allPass, side } = runSafetyCheck(price, ema8, vwap, rsi3);
-
-  // Spot mode can only go long — skip bearish signals
-  if (allPass && side === "sell" && CONFIG.tradeMode === "spot") {
-    console.log("\n── Decision ─────────────────────────────────────────────\n");
-    console.log(
-      "🚫 BEARISH signal detected but TRADE_MODE=spot — skipping short.",
-    );
-    console.log("   Set TRADE_MODE=futures in .env to enable short selling.");
-    return;
-  }
-
-  console.log("\n── Decision ─────────────────────────────────────────────\n");
-
-  const logEntry = {
-    timestamp: new Date().toISOString(),
-    symbol: CONFIG.symbol,
-    timeframe: CONFIG.timeframe,
-    price,
-    indicators: { ema8, vwap, rsi3 },
-    conditions: results,
-    allPass,
-    side,
-    tradeSize,
-    orderPlaced: false,
-    orderId: null,
-    paperTrading: CONFIG.paperTrading,
-    limits: {
-      maxTradeSizeUSD: CONFIG.maxTradeSizeUSD,
-      maxTradesPerDay: CONFIG.maxTradesPerDay,
-      tradesToday: countTodaysTrades(log),
-    },
-  };
-
-  if (!allPass) {
-    const failed = results.filter((r) => !r.pass).map((r) => r.label);
-    console.log(`🚫 TRADE BLOCKED`);
-    console.log(`   Failed conditions:`);
-    failed.forEach((f) => console.log(`   - ${f}`));
-  } else {
-    console.log(`✅ ALL CONDITIONS MET`);
-    const sideLabel = side === "sell" ? "SELL (SHORT)" : "BUY (LONG)";
-
-    if (CONFIG.paperTrading) {
-      console.log(
-        `\n📋 PAPER TRADE — would ${sideLabel} ${CONFIG.symbol} ~$${tradeSize.toFixed(2)} at market`,
-      );
-      console.log(`   (Set PAPER_TRADING=false in .env to place real orders)`);
-      logEntry.orderPlaced = true;
-      logEntry.orderId = `PAPER-${Date.now()}`;
-    } else {
-      console.log(
-        `\n🔴 PLACING LIVE ORDER — $${tradeSize.toFixed(2)} ${sideLabel} ${CONFIG.symbol}`,
-      );
-      try {
-        const order = await placeBitGetOrder(
-          CONFIG.symbol,
-          side,
-          tradeSize,
-          price,
-        );
-        logEntry.orderPlaced = true;
-        logEntry.orderId = order.orderId;
-        console.log(`✅ ORDER PLACED — ${order.orderId}`);
-      } catch (err) {
-        console.log(`❌ ORDER FAILED — ${err.message}`);
-        logEntry.error = err.message;
-      }
-    }
-  }
-
-  log.trades.push(logEntry);
-  saveLog(log);
-  console.log(`\nDecision log saved → ${LOG_FILE}`);
-
-  writeTradeCsv(logEntry);
-
-  console.log("═══════════════════════════════════════════════════════════\n");
+  console.log("\n═══════════════════════════════════════════════════════════\n");
 }
 
-if (process.argv.includes("--tax-summary")) {
-  generateTaxSummary();
-} else {
-  run().catch((err) => {
-    console.error("Bot error:", err);
-    process.exit(1);
-  });
-}
+run().catch((err) => {
+  console.error("\n❌ Bot error:", err.message);
+  process.exit(1);
+});
