@@ -13,6 +13,7 @@ import "dotenv/config";
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from "fs";
 import crypto from "crypto";
 import { execSync } from "child_process";
+import { isHermesAvailable, askHermes } from "./hermes-agent.js";
 
 // ─── Onboarding ───────────────────────────────────────────────────────────────
 
@@ -602,6 +603,42 @@ async function run() {
         console.log(`❌ ORDER FAILED — ${err.message}`);
         logEntry.error = err.message;
       }
+    }
+  }
+
+  // Hermes AI analysis (optional — only runs if HERMES_ENABLED=true and Ollama is up)
+  if (process.env.HERMES_ENABLED === "true") {
+    process.stdout.write("\n── Hermes AI Analysis ───────────────────────────────────\n\n");
+    const hermesReady = await isHermesAvailable();
+    if (hermesReady) {
+      try {
+        const bias = (() => {
+          const bullish = price > vwap && price > ema8;
+          const bearish = price < vwap && price < ema8;
+          return bullish ? "BULLISH" : bearish ? "BEARISH" : "NEUTRAL";
+        })();
+        const failedConditions = results.filter((r) => !r.pass).map((r) => r.label);
+        const analysis = await askHermes({
+          symbol: CONFIG.symbol,
+          timeframe: CONFIG.timeframe,
+          price,
+          ema8,
+          vwap,
+          rsi3,
+          bias,
+          allPass,
+          failedConditions,
+          tradeSize,
+          paperTrading: CONFIG.paperTrading,
+        });
+        console.log(`  ${analysis}\n`);
+        logEntry.hermesAnalysis = analysis;
+      } catch (err) {
+        console.log(`  Hermes unavailable: ${err.message}\n`);
+      }
+    } else {
+      console.log("  Hermes not running — skipping AI analysis.");
+      console.log("  Start it with: ollama run hermes3\n");
     }
   }
 
