@@ -330,6 +330,32 @@ conditions, not a generic template."
 
 ---
 
+## STEP 4b — Backtest the strategy before risking anything
+
+Tell the user: "Before we deploy, let's see how this strategy would have behaved on
+recent history. This is a quick sanity check — not a guarantee — but it catches
+obviously broken settings before real money is involved."
+
+Run:
+```bash
+node bot.js --backtest
+```
+
+Walk them through the output — number of trades, win rate, total PnL per $100 position,
+and max drawdown. Then tell them: "If the numbers look unreasonable (zero trades, or a
+huge drawdown), we can adjust the thresholds in `rules.json` — the `signals` and `risk`
+blocks — and re-run the backtest until it behaves the way you expect. Those same numbers
+are exactly what the live bot will enforce."
+
+Also run the coherence check so nothing in the setup contradicts itself:
+```bash
+node bot.js --check
+```
+
+Fix anything it flags before moving on.
+
+---
+
 ## STEP 5 — Deploy to Railway (run the bot 24/7 in the cloud)
 
 Tell the user: "Now let's get this running in the cloud so it works even when your
@@ -414,13 +440,14 @@ Tell the user: "Every trade your bot places is automatically recorded in a sprea
 called `trades.csv`. It was created the moment you ran the bot for the first time —
 open it now and you'll already see it's there waiting for you.
 
-Here's what it records for each trade:
+Here's what it records for each open and close:
 - Date and time
-- Exchange, symbol, side (buy/sell)
+- Exchange, symbol, action (OPEN / CLOSE / BLOCKED), side (long/short)
 - Quantity, price, total value
-- Estimated fee (0.1%) and net amount
+- Estimated fee (0.1%)
+- **Realized PnL** on every close — the profit/loss figure your accountant needs
 - Order ID, paper vs live mode
-- Notes (including which safety check conditions failed if a trade was blocked)
+- Notes (including the exit reason, or why a trade was blocked)
 
 At tax time, open the file and hand it to your accountant. Or import it directly into
 Google Sheets, Excel, or your accounting software. Nothing to reconstruct — it's all there."

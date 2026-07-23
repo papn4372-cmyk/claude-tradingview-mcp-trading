@@ -1,15 +1,15 @@
 {
   "name": "claude-tradingview-mcp-trading",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Automated trading bot — Claude + TradingView strategy + BitGet execution",
+  "type": "module",
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "dev": "node bot.js"
-  },
-  "dependencies": {
-    "dotenv": "^16.4.5",
-    "node-fetch": "^3.3.2"
+    "dev": "node bot.js",
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/check.js",
+    "backtest": "node bot.js --backtest"
   },
   "engines": {
     "node": ">=18.0.0"

@@ -1,50 +1,63 @@
 {
   "watchlist": ["BTCUSDT"],
-  "default_timeframe": "1m",
+  "default_timeframe": "4H",
 
   "strategy": {
-    "name": "VWAP + RSI(3) + EMA(8) Scalping Strategy",
+    "name": "VWAP + RSI + EMA Pullback Strategy",
     "sources": ["Lewis Jackson"],
-    "description": "Three indicators, each doing a different job. EMA(8) for trend direction, VWAP for session bias, RSI(3) for entry timing. All three must align before a trade fires."
+    "description": "Three indicators, each with a distinct job. EMA for trend direction, VWAP for session bias, a fast RSI for entry timing. All three must align before a trade fires. The numeric thresholds below are what the bot actually enforces — edit them and the safety check changes with them."
   },
 
   "indicators": {
-    "ema_8": "Trend direction. Price above EMA(8) = bullish momentum. Below = bearish.",
-    "vwap": "Session bias. Price above VWAP = buyers in control. Below = sellers. Resets at midnight UTC.",
-    "rsi_3": "Entry timing. RSI on 3 candles only — extremely sensitive. Below 30 in an uptrend = snap-back setup. Above 70 in a downtrend = reversal likely."
+    "ema": "Trend direction. Price above EMA = bullish momentum, below = bearish.",
+    "vwap": "Session bias. Price above VWAP = buyers in control, below = sellers. Resets at midnight UTC.",
+    "rsi": "Entry timing. A fast RSI period is intentionally sensitive: oversold in an uptrend = snap-back setup; overbought in a downtrend = reversal setup."
+  },
+
+  "signals": {
+    "ema_period": 8,
+    "rsi_period": 3,
+    "rsi_long_threshold": 30,
+    "rsi_short_threshold": 70,
+    "rsi_exit_level": 50,
+    "max_dist_from_vwap_pct": 1.5
   },
 
   "bias_criteria": {
-    "bullish": ["Price is above VWAP", "Price is above EMA(8)"],
-    "bearish": ["Price is below VWAP", "Price is below EMA(8)"]
+    "bullish": ["Price is above VWAP", "Price is above EMA"],
+    "bearish": ["Price is below VWAP", "Price is below EMA"]
   },
 
   "entry_rules": {
     "long": [
       "Price is above VWAP — buyers in control for the session",
-      "Price is above EMA(8) — uptrend confirmed",
-      "RSI(3) has dropped below 30 — short-term pullback in an uptrend, snap-back likely"
+      "Price is above EMA — uptrend confirmed",
+      "RSI has dropped below rsi_long_threshold — short-term pullback in an uptrend",
+      "Price within max_dist_from_vwap_pct of VWAP — not overextended"
     ],
     "short": [
       "Price is below VWAP — sellers in control",
-      "Price is below EMA(8) — downtrend confirmed",
-      "RSI(3) has spiked above 70 — overbought in a downtrend, reversal likely"
+      "Price is below EMA — downtrend confirmed",
+      "RSI has spiked above rsi_short_threshold — overbought in a downtrend",
+      "Price within max_dist_from_vwap_pct of VWAP — not overextended"
     ]
   },
 
   "exit_rules": [
-    "Exit when RSI(3) crosses back above 50 (for longs) or below 50 (for shorts)",
-    "Hard stop: 0.3% below entry for longs, 0.3% above entry for shorts",
-    "Take profit at next VWAP touch or EMA(8) cross"
+    "Exit when RSI crosses back through rsi_exit_level (mean reversion)",
+    "Hard stop at stop_loss_pct from entry",
+    "Take profit at take_profit_pct from entry"
   ],
 
-  "risk_rules": [
-    "Risk maximum 1% of portfolio per trade",
-    "Maximum trade size capped by MAX_TRADE_SIZE_USD in .env",
-    "Maximum trades per day capped by MAX_TRADES_PER_DAY in .env",
-    "Do not trade if price is more than 1.5% away from VWAP — overextended",
-    "Paper trade first — validate this strategy on your specific asset before going live"
-  ],
+  "risk": {
+    "risk_per_trade_pct": 1,
+    "stop_loss_pct": 0.3,
+    "take_profit_pct": 0.6,
+    "circuit_breaker": {
+      "max_daily_loss_pct": 3,
+      "max_consecutive_losses": 4
+    }
+  },
 
-  "notes": "Scalping strategy — designed for 1m to 5m timeframes. RSI(3) is intentionally fast and sensitive. Do not apply to higher timeframes."
+  "notes": "Thresholds in `signals` and `risk` are the live knobs — the safety check, exit logic, and circuit breaker all read them. The demo defaults suit the 4H timeframe (matching the default cron). If you switch to a scalping timeframe (1m-5m), shorten the periods and tighten the stop to match, then run `node bot.js --backtest` to sanity-check before going live."
 }

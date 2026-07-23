@@ -1,4 +1,7 @@
 .env
 *.log
 safety-check-log.json
+positions.json
+health.json
+.bot.lock
 node_modules/
